@@ -548,9 +548,11 @@ pub struct Ctx {
     pub(crate) debug_annotations: FxHashMap<ProgPoint, Vec<String>>,
     pub(crate) annotations_enabled: bool,
 
-    // Cached allocation for `try_to_allocate_bundle_to_reg` to avoid allocating
-    // a new HashSet on every call.
-    pub(crate) conflict_set: FxHashSet<LiveBundleIndex>,
+    /// The last probe of `try_to_allocate_bundle_to_reg` that saw each
+    /// bundle as a conflict, indexed by bundle.
+    pub(crate) conflict_probes: Vec<u32>,
+    /// The number of the current probe; zero is never a probe's number.
+    pub(crate) conflict_probe: u32,
 
     // Output:
     pub output: Output,
@@ -618,7 +620,8 @@ impl Default for Ctx {
             allocated_bundle_count: Default::default(),
             debug_annotations: Default::default(),
             annotations_enabled: Default::default(),
-            conflict_set: Default::default(),
+            conflict_probes: Default::default(),
+            conflict_probe: Default::default(),
             output: Default::default(),
             scratch_conflicts: Default::default(),
             scratch_bundle: Default::default(),
