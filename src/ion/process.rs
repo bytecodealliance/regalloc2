@@ -62,7 +62,11 @@ impl<'a, F: Function> Env<'a, F> {
     ) -> AllocRegResult<'b> {
         trace!("try_to_allocate_bundle_to_reg: {:?} -> {:?}", bundle, reg);
         conflicts.clear();
-        self.ctx.conflict_set.clear();
+        self.ctx.conflict_probe = self.ctx.conflict_probe.wrapping_add(1);
+        if self.ctx.conflict_probe == 0 {
+            self.ctx.conflict_probes.fill(0);
+            self.ctx.conflict_probe = 1;
+        }
         let mut max_conflict_weight = 0;
         // Traverse the BTreeMap in order by requesting the whole
         // range spanned by the bundle and iterating over that
@@ -158,7 +162,13 @@ impl<'a, F: Function> Env<'a, F> {
                     // conflicts list.
                     let conflict_bundle = self.ctx.ranges[*preg_range].bundle;
                     trace!("   -> conflict bundle {:?}", conflict_bundle);
-                    if self.ctx.conflict_set.insert(conflict_bundle) {
+                    if conflict_bundle.index() >= self.ctx.conflict_probes.len() {
+                        let len = self.ctx.bundles.len();
+                        self.ctx.conflict_probes.resize(len, 0);
+                    }
+                    let probe = &mut self.ctx.conflict_probes[conflict_bundle.index()];
+                    if *probe != self.ctx.conflict_probe {
+                        *probe = self.ctx.conflict_probe;
                         conflicts.push(conflict_bundle);
                         max_conflict_weight = core::cmp::max(
                             max_conflict_weight,
