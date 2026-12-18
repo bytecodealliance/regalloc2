@@ -307,8 +307,11 @@ There is an exception to the invariant - it's possible that the
 branch argument is defined in the same branch instruction.
 If the branch argument VReg has a fixed-reg constraint, the move
 will have to be done in the successor.
-If it has an stack or anywhere constraint, it is allocated directly
-into the block param's spillslot, so there is no need to insert moves.
+If it has a stack or anywhere constraint, the first consumer's spillslot
+is assigned as the VReg's spillslot so it is defined directly there with
+no extra move, while any additional consumers (when the VReg is passed
+to multiple block parameters, multiple successors, or is also livein)
+insert moves from that spillslot at the beginning of the successor block.
 The other constraints, reuse and any-reg, are not supported in this
 case.
 
@@ -331,13 +334,15 @@ where the argument VReg was defined in the branch instruction will
 also need moves inserted at the block beginning because the predecessor
 couldn't have inserted the required moves.
 All predecessors branch arguments to the block are checked to see if any
-are defined in the same branch instruction. For all branch arguments that
+are defined in the same branch instruction. For all branch arguments or liveins that
 are defined in the branch instruction and have fixed-reg constraints, a 
-move will be inserted from the fixed-reg to the block param's spillslot
-at the beginning of the block. In the case of stack and anywhere constraints,
-nothing is done, because in that case, the VRegs used as the branch arguments
-will be defined directly into the block param's spillslot. Reuse and any-reg
-constraints are not supported and aren't handled.
+move will be inserted from the fixed-reg to the destination spillslot
+at the beginning of the block before any scratch-register moves run. In the
+case of stack and anywhere constraints, the first consumer's spillslot is
+assigned as the defined VReg's spillslot so the branch defines it directly
+there, and any additional consumers insert moves from that spillslot at the
+beginning of the block. Reuse and any-reg constraints are not supported and
+aren't handled.
 
 
 # Edits Order

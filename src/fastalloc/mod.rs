@@ -247,9 +247,75 @@ impl<'a, F: Function> State<'a, F> {
         Ok(())
     }
 
+    /// Given that `pred` is a predecessor of `block`, handle `vreg` if it is defined on `pred`'s
+    /// branch instruction with a `Stack` or `Any` constraint and flows into `slot` at the
+    /// beginning of `block` (either as a block parameter or a livein).
+    ///
+    /// The first consumer encountered assigns `slot` as `vreg`'s spillslot so the branch defines
+    /// `vreg` directly into `slot` without an extra move. Any additional consumers (for example,
+    /// when `vreg` is passed to multiple block parameters, multiple successors, or is also livein)
+    /// emit a move from `vreg`'s spillslot to `slot` at the start of `block`.
+    fn move_if_stack_def_pred_branch(
+        &mut self,
+        block: Block,
+        pred: Block,
+        vreg: VReg,
+        slot: SpillSlot,
+    ) -> Result<(), RegAllocError> {
+        let pred_last_inst = self.func.block_insns(pred).last();
+        let move_from = self
+            .func
+            .inst_operands(pred_last_inst)
+            .iter()
+            .find_map(|op| {
+                if op.kind() == OperandKind::Def && op.vreg() == vreg {
+                    if self.func.block_preds(block).len() > 1 {
+                        panic!(
+                            "Multiple predecessors when a branch arg/livein is defined on the branch"
+                        );
+                    }
+                    match op.constraint() {
+                        OperandConstraint::FixedReg(reg) if self.fixed_stack_slots.contains(reg) => {
+                            trace!("Vreg {vreg} defined in fixed stack slot {reg} on pred {pred:?} branch");
+                            Some(Allocation::reg(reg))
+                        }
+                        OperandConstraint::FixedReg(_) => None,
+                        OperandConstraint::Stack | OperandConstraint::Any => {
+                            if self.vreg_spillslots[vreg.vreg()].is_invalid() {
+                                self.vreg_spillslots[vreg.vreg()] = slot;
+                                None
+                            } else if self.vreg_spillslots[vreg.vreg()] == slot {
+                                None
+                            } else {
+                                Some(Allocation::stack(self.vreg_spillslots[vreg.vreg()]))
+                            }
+                        }
+                        constraint => panic!(
+                            "fastalloc does not support using any-reg or reuse constraints ({}) defined on a branch instruction as a branch arg/livein on the same instruction",
+                            constraint
+                        ),
+                    }
+                } else {
+                    None
+                }
+            });
+        if let Some(from) = move_from {
+            let to = Allocation::stack(slot);
+            trace!("Inserting edit to move from {from} to {to}");
+            self.add_move(
+                self.func.block_insns(block).first(),
+                from,
+                to,
+                vreg.class(),
+                InstPosition::Before,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Given that `pred` is a predecessor of `block`, check if `vreg` is defined on `pred`s branch instruction
     /// in a fixed register and if it is, insert an edit to move from that fixed register to `slot` at the beginning of `block`.
-    fn move_if_def_pred_branch(
+    fn move_if_fixed_def_pred_branch(
         &mut self,
         block: Block,
         pred: Block,
@@ -264,14 +330,17 @@ impl<'a, F: Function> State<'a, F> {
                     panic!("Multiple predecessors when a branch arg/livein is defined on the branch");
                 }
                 match op.constraint() {
-                    OperandConstraint::FixedReg(reg) => {
+                    OperandConstraint::FixedReg(reg) if !self.fixed_stack_slots.contains(reg) => {
                         trace!("Vreg {vreg} defined on pred {pred:?} branch");
                         Some(Allocation::reg(reg))
-                    },
-                    // In these cases, the vreg is defined directly into the block param
-                    // spillslot.
-                    OperandConstraint::Stack | OperandConstraint::Any => None,
-                    constraint => panic!("fastalloc does not support using any-reg or reuse constraints ({}) defined on a branch instruction as a branch arg/livein on the same instruction", constraint),
+                    }
+                    OperandConstraint::FixedReg(_)
+                    | OperandConstraint::Stack
+                    | OperandConstraint::Any => None,
+                    constraint => panic!(
+                        "fastalloc does not support using any-reg or reuse constraints ({}) defined on a branch instruction as a branch arg/livein on the same instruction",
+                        constraint
+                    ),
                 }
             } else {
                 None
@@ -861,7 +930,7 @@ impl<'a, F: Function> Env<'a, F> {
             // used (in `prev_alloc`, that is).
             else {
                 trace!("Move reason: Prev allocation doesn't meet constraints");
-                if op.kind() == OperandKind::Def {
+                if op.kind() == OperandKind::Def && !self.func.is_branch(inst) {
                     trace!("Adding edit from {new_alloc:?} to {curr_alloc:?} after inst {inst:?} for {op}");
                     self.add_move(inst, new_alloc, curr_alloc, op.class(), InstPosition::After)?;
                 }
@@ -1057,7 +1126,6 @@ impl<'a, F: Function> Env<'a, F> {
         op_idx: usize,
         op: Operand,
         operands: &[Operand],
-        block: Block,
         inst: Inst,
     ) -> Result<(), RegAllocError> {
         trace!("Allocating def operand {op}");
@@ -1072,50 +1140,29 @@ impl<'a, F: Function> Env<'a, F> {
             );
             trace!("allocating reuse op {op} as {new_reuse_op}");
             self.process_operand_allocation(inst, new_reuse_op, op_idx)?;
-        } else if self.func.is_branch(inst) {
-            // If the defined vreg is used as a branch arg and it has an
-            // any or stack constraint, define it into the block param spillslot
-            let mut param_spillslot = None;
-            'outer: for (succ_idx, succ) in self.func.block_succs(block).iter().cloned().enumerate()
-            {
-                for (param_idx, branch_arg_vreg) in self
-                    .func
-                    .branch_blockparams(block, inst, succ_idx)
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                {
-                    if op.vreg() == branch_arg_vreg {
-                        if matches!(
-                            op.constraint(),
-                            OperandConstraint::Any | OperandConstraint::Stack
-                        ) {
-                            let block_param = self.func.block_params(succ)[param_idx];
-                            param_spillslot = Some(self.get_spillslot(block_param));
-                        }
-                        break 'outer;
-                    }
-                }
-            }
-            if let Some(param_spillslot) = param_spillslot {
-                let spillslot = self.vreg_spillslots[op.vreg().vreg()];
-                self.vreg_spillslots[op.vreg().vreg()] = param_spillslot;
-                let op = Operand::new(op.vreg(), OperandConstraint::Stack, op.kind(), op.pos());
-                self.process_operand_allocation(inst, op, op_idx)?;
-                self.vreg_spillslots[op.vreg().vreg()] = spillslot;
-            } else {
-                self.process_operand_allocation(inst, op, op_idx)?;
-            }
+        } else if self.func.is_branch(inst)
+            && matches!(
+                op.constraint(),
+                OperandConstraint::Any | OperandConstraint::Stack
+            )
+        {
+            // Branch-defined `Any`/`Stack` values cannot emit post-branch moves; define them
+            // directly into `op.vreg()`'s spillslot (which `reload_at_begin` in successors has
+            // already pre-assigned or copied from).
+            let op = Operand::new(op.vreg(), OperandConstraint::Stack, op.kind(), op.pos());
+            self.process_operand_allocation(inst, op, op_idx)?;
         } else {
             self.process_operand_allocation(inst, op, op_idx)?;
         }
         let slot = self.vreg_spillslots[op.vreg().vreg()];
         if slot.is_valid() {
             self.vreg_to_live_inst_range[op.vreg().vreg()].2 = Allocation::stack(slot);
-            let curr_alloc = self.vreg_allocs[op.vreg().vreg()];
-            let new_alloc = Allocation::stack(self.vreg_spillslots[op.vreg().vreg()]);
-            if curr_alloc != new_alloc {
-                self.add_move(inst, curr_alloc, new_alloc, op.class(), InstPosition::After)?;
+            if !self.func.is_branch(inst) {
+                let curr_alloc = self.vreg_allocs[op.vreg().vreg()];
+                let new_alloc = Allocation::stack(slot);
+                if curr_alloc != new_alloc {
+                    self.add_move(inst, curr_alloc, new_alloc, op.class(), InstPosition::After)?;
+                }
             }
         }
         self.vreg_to_live_inst_range[op.vreg().vreg()].0 = ProgPoint::after(inst);
@@ -1272,7 +1319,7 @@ impl<'a, F: Function> Env<'a, F> {
 
         for (op_idx, op) in operands.late() {
             if op.kind() == OperandKind::Def {
-                self.alloc_def_op(op_idx, op, operands.0, block, inst)?;
+                self.alloc_def_op(op_idx, op, operands.0, inst)?;
             } else {
                 self.alloc_use(op_idx, op, inst)?;
             }
@@ -1282,7 +1329,7 @@ impl<'a, F: Function> Env<'a, F> {
             if op.kind() == OperandKind::Use {
                 self.alloc_use(op_idx, op, inst)?;
             } else {
-                self.alloc_def_op(op_idx, op, operands.0, block, inst)?;
+                self.alloc_def_op(op_idx, op, operands.0, inst)?;
             }
         }
 
@@ -1416,9 +1463,14 @@ impl<'a, F: Function> Env<'a, F> {
                 InstPosition::Before,
             )?;
         }
-        // Reset this, in case a fixed reg used by a branch arg defined on the branch
-        // is used as a scratch reg in the previous loop.
-        self.state.scratch_regs = self.state.dedicated_scratch_regs.clone();
+        // Reset scratch regs and available pregs before handling branch-defined values.
+        // Edits are pushed in reverse execution order:
+        // 1. Stack/Any (and `fixed_stack_slots` FixedReg) branch-def copies are pushed first so
+        //    they execute *after* physical FixedReg branch-defs have been saved to the stack,
+        //    when all allocatable registers are free to serve as scratch registers.
+        // 2. Physical FixedReg branch-def stores are pushed second so they execute *first* on
+        //    block entry before any scratch-register move can clobber them.
+        self.reset_available_pregs_and_scratch_regs();
 
         let get_succ_idx_of_pred = |pred, func: &F| {
             for (idx, pred_succ) in func.block_succs(pred).iter().enumerate() {
@@ -1431,9 +1483,35 @@ impl<'a, F: Function> Env<'a, F> {
                 block, pred
             );
         };
-        trace!(
-            "Checking for predecessor branch args/livein vregs defined in the branch with fixed-reg constraint"
-        );
+        trace!("Checking for predecessor branch args/livein vregs defined in the branch");
+        for (param_idx, block_param) in self.func.block_params(block).iter().cloned().enumerate() {
+            // Block param is never used. Don't bother.
+            if self.state.vreg_spillslots[block_param.vreg()].is_invalid() {
+                continue;
+            }
+            for pred in self.func.block_preds(block).iter().cloned() {
+                let pred_last_inst = self.func.block_insns(pred).last();
+                let curr_block_succ_idx = get_succ_idx_of_pred(pred, self.func);
+                let branch_arg_for_param =
+                    self.func
+                        .branch_blockparams(pred, pred_last_inst, curr_block_succ_idx)[param_idx];
+                self.state.move_if_stack_def_pred_branch(
+                    block,
+                    pred,
+                    branch_arg_for_param,
+                    self.state.vreg_spillslots[block_param.vreg()],
+                )?;
+            }
+        }
+        for vreg in self.live_vregs.iter() {
+            for pred in self.func.block_preds(block).iter().cloned() {
+                let slot = self.state.vreg_spillslots[vreg.vreg()];
+                self.state
+                    .move_if_stack_def_pred_branch(block, pred, vreg, slot)?;
+            }
+        }
+
+        self.reset_available_pregs_and_scratch_regs();
         for (param_idx, block_param) in self.func.block_params(block).iter().cloned().enumerate() {
             // Block param is never used. Don't bother.
             if self.state.vreg_spillslots[block_param.vreg()].is_invalid() {
@@ -1447,7 +1525,7 @@ impl<'a, F: Function> Env<'a, F> {
                         .branch_blockparams(pred, pred_last_inst, curr_block_succ_idx)[param_idx];
                 // If the branch arg is defined in the branch instruction, the move will have to be done
                 // here, instead of at the end of the predecessor block.
-                self.state.move_if_def_pred_branch(
+                self.state.move_if_fixed_def_pred_branch(
                     block,
                     pred,
                     branch_arg_for_param,
@@ -1461,7 +1539,7 @@ impl<'a, F: Function> Env<'a, F> {
                 // Move from the reg into its spillslot if it's defined in a predecessor's
                 // branch instruction.
                 self.state
-                    .move_if_def_pred_branch(block, pred, vreg, slot)?;
+                    .move_if_fixed_def_pred_branch(block, pred, vreg, slot)?;
             }
         }
         if trace_enabled!() {

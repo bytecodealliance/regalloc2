@@ -212,7 +212,7 @@ struct RealInst {
 impl RealInst {
     fn is_branch(&self) -> bool {
         match self.kind {
-            RealInstKind::Branch(_, _) => true,
+            RealInstKind::Branch(_) => true,
             _ => false,
         }
     }
@@ -227,7 +227,7 @@ impl RealInst {
 
 enum RealInstKind {
     Normal,
-    Branch(Block, Vec<VReg>),
+    Branch(Vec<Vec<VReg>>),
     Ret,
 }
 
@@ -309,7 +309,357 @@ impl Function for RealFunction {
         }
     }
 
-    fn branch_blockparams(&self, _block: Block, _insn: Inst, _succ_idx: usize) -> &[VReg] {
-        &[]
+    fn branch_blockparams(&self, _block: Block, insn: Inst, succ_idx: usize) -> &[VReg] {
+        match &self.insts[insn.index()].kind {
+            RealInstKind::Branch(args) => &args[succ_idx],
+            _ => &[],
+        }
+    }
+}
+
+#[cfg(feature = "checker")]
+mod branch_def_tests {
+    use super::*;
+    use crate::checker::Checker;
+
+    fn run_and_check(f: &RealFunction, env: &MachineEnv) -> crate::Output {
+        let mut options = RegallocOptions::default();
+        options.validate_ssa = true;
+        options.algorithm = Algorithm::Fastalloc;
+        let out = run(f, env, &options).expect("fastalloc failed");
+        for block in 0..f.num_blocks() {
+            let last = f.block_insns(Block::new(block)).last();
+            if f.is_branch(last) {
+                assert!(
+                    !out.edits
+                        .iter()
+                        .any(|&(pos, _)| pos == ProgPoint::after(last)),
+                    "unexpected edit after terminator branch {last:?}: {:?}",
+                    out.edits
+                );
+            }
+        }
+        let mut checker = Checker::new(f, env);
+        checker.prepare(&out);
+        checker.run().expect("checker failed");
+        out
+    }
+
+    fn build_cfg(
+        num_vregs: usize,
+        blocks: Vec<(
+            Vec<VReg>,
+            Vec<Block>,
+            Vec<Block>,
+            Vec<(Vec<Operand>, RealInstKind)>,
+        )>,
+    ) -> RealFunction {
+        let mut f = RealFunction::default();
+        f.num_vregs = num_vregs;
+        for (params, preds, succs, insts) in blocks {
+            f.blocks.push(RealBlock {
+                params,
+                preds,
+                succs,
+            });
+            let start_inst = f.insts.len();
+            for (ops, kind) in insts {
+                let inst_ix = Inst::new(f.insts.len());
+                f.insts.push(RealInst {
+                    inst: inst_ix,
+                    kind,
+                });
+                let start_op = f.operands.len();
+                f.operands.extend(ops);
+                f.operand_ranges.push((start_op, f.operands.len()));
+            }
+            f.inst_ranges.push((start_inst, f.insts.len()));
+        }
+        f
+    }
+
+    #[test]
+    fn test_branch_def_any_duplicate_blockparams_first_dead() {
+        // Reproduces wasmtime#15362: a branch instruction defines v0 with `Any`
+        // and passes `[v0, v0]` to `block1(v1, v2)` where `v1` is unused and `v2` is live.
+        let env = mach_env(4);
+        let f = build_cfg(
+            3,
+            vec![
+                (
+                    vec![],
+                    vec![],
+                    vec![Block::new(1)],
+                    vec![(
+                        vec![op(Def, 0, Any)],
+                        RealInstKind::Branch(vec![vec![v(0), v(0)]]),
+                    )],
+                ),
+                (
+                    vec![v(1), v(2)],
+                    vec![Block::new(0)],
+                    vec![],
+                    vec![(vec![op(Use, 2, FixedReg(p(0)))], RealInstKind::Ret)],
+                ),
+            ],
+        );
+        let out = run_and_check(&f, &env);
+        // Dead v1 needs no spillslot; v0 shares v2's single spillslot (size 2).
+        assert_eq!(out.num_spillslots, 2);
+    }
+
+    #[test]
+    fn test_branch_def_any_duplicate_blockparams_both_live() {
+        let env = mach_env(4);
+        let f = build_cfg(
+            3,
+            vec![
+                (
+                    vec![],
+                    vec![],
+                    vec![Block::new(1)],
+                    vec![(
+                        vec![op(Def, 0, Any)],
+                        RealInstKind::Branch(vec![vec![v(0), v(0)]]),
+                    )],
+                ),
+                (
+                    vec![v(1), v(2)],
+                    vec![Block::new(0)],
+                    vec![],
+                    vec![(vec![op(Use, 1, Reg), op(Use, 2, Reg)], RealInstKind::Ret)],
+                ),
+            ],
+        );
+        run_and_check(&f, &env);
+    }
+
+    #[test]
+    fn test_branch_def_stack_multi_succ_and_livein() {
+        let env = mach_env(4);
+        // block0 defines v0 (Stack) and v1 (Any), branches to block1(v0, v1) and block2(v0).
+        // block1 jumps to block3 which uses both block1's param v2 and v0 directly as a livein.
+        let f = build_cfg(
+            5,
+            vec![
+                (
+                    vec![],
+                    vec![],
+                    vec![Block::new(1), Block::new(2)],
+                    vec![(
+                        vec![op(Def, 0, Stack), op(Def, 1, Any)],
+                        RealInstKind::Branch(vec![vec![v(0), v(1)], vec![v(0)]]),
+                    )],
+                ),
+                (
+                    vec![v(2), v(3)],
+                    vec![Block::new(0)],
+                    vec![Block::new(3)],
+                    vec![(vec![op(Use, 3, Reg)], RealInstKind::Branch(vec![vec![]]))],
+                ),
+                (
+                    vec![v(4)],
+                    vec![Block::new(0)],
+                    vec![],
+                    vec![(vec![op(Use, 4, Reg)], RealInstKind::Ret)],
+                ),
+                (
+                    vec![],
+                    vec![Block::new(1)],
+                    vec![],
+                    vec![(vec![op(Use, 2, Reg), op(Use, 0, Reg)], RealInstKind::Ret)],
+                ),
+            ],
+        );
+        run_and_check(&f, &env);
+    }
+
+    #[test]
+    fn test_branch_def_fixed_and_duplicate_any_single_reg_no_clobber() {
+        // Only 1 allocatable register p0 and no dedicated scratch register.
+        // block0 branch defines v0 in FixedReg(p0) and v1 in Any, passing [v0, v1, v1]
+        // to block1(v2, v3, v4). FixedReg(p0) must be saved to v2's spillslot before p0
+        // is borrowed as scratch to copy v1's spillslot into v4's spillslot.
+        let env = mach_env(1);
+        let f = build_cfg(
+            6,
+            vec![
+                (
+                    vec![],
+                    vec![],
+                    vec![Block::new(1)],
+                    vec![(
+                        vec![op(Def, 0, FixedReg(p(0))), op(Def, 1, Any)],
+                        RealInstKind::Branch(vec![vec![v(0), v(1), v(1)]]),
+                    )],
+                ),
+                (
+                    vec![v(2), v(3), v(4)],
+                    vec![Block::new(0)],
+                    vec![],
+                    vec![
+                        (vec![op(Use, 2, Reg)], RealInstKind::Normal),
+                        (
+                            vec![op(Def, 5, FixedReg(p(0))), op(Use, 3, Reg)],
+                            RealInstKind::Normal,
+                        ),
+                        (vec![op(Use, 4, Reg)], RealInstKind::Ret),
+                    ],
+                ),
+            ],
+        );
+        run_and_check(&f, &env);
+    }
+
+    #[test]
+    fn test_branch_def_fixed_livein_no_post_branch_edit() {
+        let env = mach_env(2);
+        let f = build_cfg(
+            1,
+            vec![
+                (
+                    vec![],
+                    vec![],
+                    vec![Block::new(1), Block::new(2)],
+                    vec![(
+                        vec![op(Def, 0, FixedReg(p(0)))],
+                        RealInstKind::Branch(vec![vec![], vec![]]),
+                    )],
+                ),
+                (
+                    vec![],
+                    vec![Block::new(0)],
+                    vec![],
+                    vec![(vec![op(Use, 0, Reg)], RealInstKind::Ret)],
+                ),
+                (
+                    vec![],
+                    vec![Block::new(0)],
+                    vec![],
+                    vec![(vec![op(Use, 0, FixedReg(p(1)))], RealInstKind::Ret)],
+                ),
+            ],
+        );
+        run_and_check(&f, &env);
+    }
+
+    #[test]
+    fn test_branch_def_fixed_stack_slot_with_live_fixed_reg() {
+        let mut env = mach_env(2);
+        env.fixed_stack_slots.push(p(32));
+        let f = build_cfg(
+            4,
+            vec![
+                (
+                    vec![],
+                    vec![],
+                    vec![Block::new(1)],
+                    vec![(
+                        vec![op(Def, 0, FixedReg(p(1))), op(Def, 1, FixedReg(p(32)))],
+                        RealInstKind::Branch(vec![vec![v(0), v(1)]]),
+                    )],
+                ),
+                (
+                    vec![v(2), v(3)],
+                    vec![Block::new(0)],
+                    vec![],
+                    vec![(vec![op(Use, 2, Reg), op(Use, 3, Reg)], RealInstKind::Ret)],
+                ),
+            ],
+        );
+        run_and_check(&f, &env);
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn fuzz_branch_defs() {
+        arbtest::arbtest(|u| {
+            let num_regs = u.int_in_range(1..=4)?;
+            let mut env = mach_env(num_regs);
+            if u.arbitrary()? {
+                env.fixed_stack_slots.push(p(32));
+            }
+            let num_succs = u.int_in_range(1..=2)?;
+            let num_defs = u.int_in_range(1..=5)?;
+            let mut next_vreg = 0usize;
+            let mut branch_ops = Vec::new();
+            let mut used_fixed = Vec::new();
+            let mut def_vregs = Vec::new();
+            for _ in 0..num_defs {
+                let vr = next_vreg;
+                next_vreg += 1;
+                def_vregs.push(v(vr));
+                let choice = u.int_in_range(0..=2)?;
+                let constraint = match choice {
+                    0 => Any,
+                    1 => Stack,
+                    _ => {
+                        let reg_ix = u.int_in_range(0..=num_regs)?;
+                        let preg = if reg_ix == num_regs && !env.fixed_stack_slots.is_empty() {
+                            p(32)
+                        } else {
+                            p(reg_ix % num_regs)
+                        };
+                        if used_fixed.contains(&preg) {
+                            Any
+                        } else {
+                            used_fixed.push(preg);
+                            FixedReg(preg)
+                        }
+                    }
+                };
+                branch_ops.push(op(Def, vr, constraint));
+            }
+
+            let mut branch_args = Vec::new();
+            let mut succ_blocks = Vec::new();
+            let mut blocks = Vec::new();
+            for s in 0..num_succs {
+                succ_blocks.push(Block::new(1 + s));
+                let num_params = u.int_in_range(0..=5)?;
+                let mut args = Vec::new();
+                let mut params = Vec::new();
+                for _ in 0..num_params {
+                    args.push(*u.choose(&def_vregs)?);
+                    let pv = v(next_vreg);
+                    next_vreg += 1;
+                    params.push(pv);
+                }
+                branch_args.push(args);
+
+                let mut insts = Vec::new();
+                let num_uses = u.int_in_range(0..=4)?;
+                for ui in 0..num_uses {
+                    let cand = if !params.is_empty() && u.arbitrary::<bool>()? {
+                        *u.choose(&params)?
+                    } else {
+                        *u.choose(&def_vregs)?
+                    };
+                    let constraint = if u.arbitrary::<bool>()? { Reg } else { Any };
+                    let kind = if ui + 1 == num_uses {
+                        RealInstKind::Ret
+                    } else {
+                        RealInstKind::Normal
+                    };
+                    insts.push((vec![op(Use, cand.vreg(), constraint)], kind));
+                }
+                if insts.is_empty() {
+                    insts.push((vec![], RealInstKind::Ret));
+                }
+                blocks.push((params, vec![Block::new(0)], vec![], insts));
+            }
+
+            let mut all_blocks = vec![(
+                vec![],
+                vec![],
+                succ_blocks,
+                vec![(branch_ops, RealInstKind::Branch(branch_args))],
+            )];
+            all_blocks.extend(blocks);
+            let f = build_cfg(next_vreg, all_blocks);
+            run_and_check(&f, &env);
+            Ok(())
+        })
+        .budget_ms(1_000);
     }
 }
